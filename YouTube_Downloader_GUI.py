@@ -40,6 +40,7 @@ import tempfile
 import time
 import threading
 import traceback
+import uuid
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
@@ -482,7 +483,9 @@ def build_command(job, tools: dict, base: Path):
         folder = folder.replace(")s/", f").{min(limit, 60)}B/")
     name = re.sub(r"%\((title|playlist_title|section_title)\)s",
                   lambda m: f"%({m[1]}).{limit}B", name)
-    cmd += ["--paths", o["dest"], "-o", folder + name]
+    # parciais, fragmentos e arquivos intermediários ficam numa pasta temporária própria;
+    # só o resultado final vai para a pasta de destino
+    cmd += ["--paths", o["dest"], "--paths", f"temp:{job.tmp_dir()}", "-o", folder + name]
 
     # o que baixar
     want_subs = mode in ("subs", "subs_thumb") or (media and o["subs"])
@@ -1019,6 +1022,27 @@ PP_STEPS = {
 }
 
 
+TEMP_DIR_NAME = ".ytdlp_temp"  # dentro da pasta de destino; só o que for parcial fica aqui
+TEMP_ID_RE = re.compile(r"[0-9a-f]{8}")
+
+
+def remove_tree(path: Path, tries: int = 10) -> bool:
+    """Apaga uma pasta. No Windows espera um pouco até os arquivos serem liberados."""
+    for _ in range(tries):
+        if not path.exists():
+            break
+        try:
+            shutil.rmtree(path)
+        except OSError:
+            time.sleep(0.5)
+    if path.parent.name == TEMP_DIR_NAME:
+        try:
+            path.parent.rmdir()  # remove a pasta .ytdlp_temp quando ficou vazia
+        except OSError:
+            pass
+    return not path.exists()
+
+
 class Job:
     def __init__(self, num: int, url: str, opts: dict, label: str):
         self.num, self.url, self.opts, self.label = num, url, opts, label
@@ -1035,6 +1059,11 @@ class Job:
         self.playlist = ""
         self.no_cookies = False
         self.restored = False
+        self.tmp_id = uuid.uuid4().hex[:8]
+
+    def tmp_dir(self) -> Path:
+        """Pasta com os arquivos parciais deste download (apagada ao cancelar ou falhar)."""
+        return Path(self.opts["dest"]) / TEMP_DIR_NAME / self.tmp_id
 
     def alive(self) -> bool:
         return self.thread is not None and self.thread.is_alive()
@@ -2089,6 +2118,7 @@ class App:
         self._set_app_icon()
         self._sync_state()
         self._restore_session()
+        self._sweep_temp()
         self._poll()
 
     def px(self, value: int) -> int:
@@ -2313,7 +2343,7 @@ class App:
                 "pct": round(j.pct, 1), "state": j.state,
                 # o passo de quem está baixando muda o tempo todo e não precisa ser salvo
                 "step": "" if j.state == RUN else j.step,
-                "playlist": j.playlist, "files": j.files,
+                "playlist": j.playlist, "files": j.files, "tmp_id": j.tmp_id,
                 "log": str(j.log_path) if j.log_path else "",
                 "opts": self._safe_opts(j.opts)})
         return {"links": self.txt_urls.get("1.0", "end-1c"),
@@ -2364,6 +2394,8 @@ class App:
                 job.pct = max(0.0, min(100.0, float(item["pct"])))
                 job.state, job.step = item["state"], str(item["step"])
                 job.playlist = str(item.get("playlist") or "")
+                if TEMP_ID_RE.fullmatch(str(item.get("tmp_id", ""))):
+                    job.tmp_id = item["tmp_id"]  # continua usando a mesma pasta de parciais
                 job.files = [str(f) for f in item.get("files") or []]
                 job.log_path = Path(item["log"]) if item.get("log") else None
                 job.restored = True
@@ -3008,6 +3040,8 @@ class App:
                             icon="warning", default="no"):
                         continue
                     job.restored = False
+                if job.state != PAUSED:  # recomeço do zero: pasta nova, a antiga está sendo apagada
+                    job.tmp_id = uuid.uuid4().hex[:8]
                 job.state, job.step = WAIT, tr("Aguardando")
                 self._refresh_row(job)
 
@@ -3019,6 +3053,39 @@ class App:
         for job in jobs:
             if job.state not in (DONE, CANCELED):
                 self._stop(job, CANCELED, "Cancelado")
+                self._cleanup_job(job)
+
+    def _cleanup_job(self, job: Job):
+        """Apaga, em segundo plano, o que ficou pela metade deste item."""
+        thread, folder, log = job.thread, job.tmp_dir(), job.log_path
+
+        def work():
+            if thread is not None:
+                thread.join(timeout=30)  # espera o yt-dlp/ffmpeg soltarem os arquivos
+            if folder.exists() and remove_tree(folder) and log is not None:
+                try:
+                    with open(log, "a", encoding="utf-8") as f:
+                        f.write("\nArquivos temporários removidos.\n")
+                except OSError:
+                    pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _sweep_temp(self):
+        """Ao abrir: apaga sobras de downloads que não existem mais na fila.
+
+        A lista é montada agora (só o que já existe); a remoção roda em segundo plano."""
+        keep = {j.tmp_id for j in self.jobs.values() if j.state not in (DONE, ERROR, CANCELED)}
+        dests = {j.opts["dest"] for j in self.jobs.values()} | {self.v["dest"].get()}
+        orphans = []
+        for dest in dests:
+            root = Path(dest) / TEMP_DIR_NAME
+            try:
+                orphans += [d for d in root.iterdir() if d.is_dir()
+                            and TEMP_ID_RE.fullmatch(d.name) and d.name not in keep]
+            except OSError:
+                continue
+        if orphans:
+            threading.Thread(target=lambda: [remove_tree(d) for d in orphans], daemon=True).start()
 
     def move(self, where: str):
         """Reordena os itens selecionados; a fila começa sempre de cima para baixo."""
@@ -3251,6 +3318,7 @@ class App:
             if job.no_cookies:
                 job.step += " " + tr("(sem cookies)")
             self._history_add(job)
+            self._cleanup_job(job)  # concluído ou com erro: não deixa parciais para trás
         else:
             job.pct = data.get("pct", job.pct)
             job.step = data.get("step", job.step)
