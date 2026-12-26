@@ -447,6 +447,28 @@ def risky_args(args: list) -> list:
     return found
 
 
+def valid_name_template(text: str) -> bool:
+    """Confere se cada %(campo) do modelo fecha o parêntese e termina com um tipo (ex.: s)."""
+    pos = 0
+    while (start := text.find("%(", pos)) != -1:
+        if start and text[start - 1] == "%":  # %% é um % literal
+            pos = start + 2
+            continue
+        depth, i = 0, start + 1
+        while i < len(text):
+            depth += text[i] == "("
+            depth -= text[i] == ")"
+            if depth == 0:
+                break
+            i += 1
+        else:
+            return False
+        if not re.match(r"[-#0 +.,\d]*[A-Za-z]", text[i + 1:]):
+            return False
+        pos = i + 1
+    return True
+
+
 def clean_filename(name: str) -> str:
     n = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name or "")
     return re.sub(r"\s+", " ", n).strip(" .")[:80].strip(" .")
@@ -852,7 +874,7 @@ def download_preview(tools: dict, base: Path, folder: Path, url: str, raw: dict,
                                 **popen_kwargs())
         holder["proc"] = proc
         errors, name = [], ""
-        reader = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
+        reader = threading.Thread(target=errors.extend, args=(proc.stderr,), daemon=True)
         reader.start()
         for line in proc.stdout:
             if line.startswith("@@PROG@@"):
@@ -1188,15 +1210,19 @@ class Runner(threading.Thread):
             pass
         err = threading.Thread(target=self._read_errors, args=(proc.stderr, log), daemon=True)
         err.start()
-        for raw in proc.stdout:
-            line = raw.rstrip("\r\n")
-            if not line.startswith(("@@PROG@@", "@@PP@@")):
-                log.write(line + "\n")
-            try:
-                self._parse(line)
-            except (ValueError, TypeError):
-                pass
-        proc.wait()
+        try:
+            for raw in proc.stdout:
+                line = raw.rstrip("\r\n")
+                if not line.startswith(("@@PROG@@", "@@PP@@")):
+                    log.write(line + "\n")
+                try:
+                    self._parse(line)
+                except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+                    pass  # uma linha estranha não derruba o download
+            proc.wait()
+        finally:
+            if proc.poll() is None:  # falha inesperada: não deixa o yt-dlp rodando escondido
+                kill_tree(proc)
         err.join(timeout=5)
         return proc.returncode
 
@@ -1616,7 +1642,7 @@ class ClipEditor(_Timers, tk.Toplevel):
         media = app.media_cache.get(self.url)
         if media and Path(media["path"]).is_file():
             # vídeo deste link já carregado antes: reaproveita, sem baixar de novo
-            self.load(Path(media["path"]), media.get("origin", "link"), self.url, media.get("info"))
+            self.load(Path(media["path"]), media.get("origin", "link"), media.get("info"))
         else:
             self.preload_link()  # abre já carregando a prévia do link
         self.later(100, self._poll)
@@ -1756,13 +1782,13 @@ class ClipEditor(_Timers, tk.Toplevel):
         self.later(100, self._poll)
 
     # ---- carregar vídeo --------------------------------------------------------
-    def load(self, path: Path, origin: str, url, info=None):
+    def load(self, path: Path, origin: str, info=None):
         def work():
             data = info or probe_media(self.tools, path)
-            return lambda: self._loaded(path, origin, url, data)
+            return lambda: self._loaded(path, origin, data)
         self._bg(tr("Analisando o vídeo..."), work)
 
-    def _loaded(self, path, origin, url, info):
+    def _loaded(self, path, origin, info):
         self._stop_play()
         changed = str(path) != str(self.path)
         self.path, self.info, self.origin = path, info, origin
@@ -1792,7 +1818,7 @@ class ClipEditor(_Timers, tk.Toplevel):
         st = self.dialog.preview
         if st["state"] == "ready":
             if str(self.path) != st["path"]:
-                self.load(Path(st["path"]), "link", self.url)
+                self.load(Path(st["path"]), "link")
             self.status.set("")
         elif st["state"] == "loading":
             self.status.set(tr("Pré-carregando a prévia do link... {pct}%", pct=int(st["pct"])))
@@ -2119,6 +2145,7 @@ class App:
         self._sync_state()
         self._restore_session()
         self._sweep_temp()
+        self._prune_logs()
         self._poll()
 
     def px(self, value: int) -> int:
@@ -2232,8 +2259,19 @@ class App:
         combo.set(languages.get(self.v["language"].get(), languages[""]))
         combo.pack(side="left")
         codes = {name: code for code, name in languages.items()}
-        combo.bind("<<ComboboxSelected>>", lambda e: self.root.after_idle(
-            self.change_language, codes[combo.get()]))
+        current = self.v["language"].get()
+
+        def choose(_event):
+            code = codes[combo.get()]
+            if code == current:
+                return
+            windows = [w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)]
+            if windows and not messagebox.askyesno(APP_TITLE, tr(
+                    "Trocar o idioma fecha as janelas de configuração abertas. Continuar?")):
+                combo.set(languages[current])
+                return
+            self.root.after_idle(self.change_language, code)
+        combo.bind("<<ComboboxSelected>>", choose)
 
     def change_language(self, code: str):
         """Reconstrói a tela no novo idioma sem interromper os downloads."""
@@ -2733,6 +2771,20 @@ class App:
             self.tree.heading(col, text=title)
             self.tree.column(col, width=self.px(width), minwidth=self.px(60))
         self.tree.grid(row=1, column=0, sticky="nsew", padx=(6, 0))
+        self.menu = tk.Menu(self.tree, tearoff=0)
+        for text, command in (("Pausar", self.pause), ("Retomar", self.resume),
+                              ("Cancelar", self.cancel), (None, None),
+                              ("Remover da fila", self.remove_selected), (None, None),
+                              ("Abrir pasta", self.open_dest), ("Abrir log", self.open_log),
+                              ("Copiar link", self.copy_links), ("Ver comando", self.preview_command)):
+            if text is None:
+                self.menu.add_separator()
+            else:
+                self.menu.add_command(label=tr(text), command=command)
+        for button in ("<Button-3>", "<Button-2>"):  # direito no Windows/Linux; no macOS é o 2
+            self.tree.bind(button, self._queue_menu)
+        self.tree.bind("<Delete>", lambda e: self.remove_selected())
+        self.tree.bind("<Double-1>", lambda e: self.open_dest() if self.tree.identify_row(e.y) else None)
         self.tree.bind("<Alt-Up>", lambda e: (self.move("up"), "break")[1])
         self.tree.bind("<Alt-Down>", lambda e: (self.move("down"), "break")[1])
         sc = ttk.Scrollbar(box, command=self.tree.yview)
@@ -2929,6 +2981,8 @@ class App:
             custom = split_args(o["custom"])
         except ValueError as e:
             raise ValueError(tr("Comando personalizado inválido (aspas?):") + f" {e}")
+        if not valid_name_template(o["name_tpl"]):
+            raise ValueError(tr("Modelo de nome do arquivo inválido. Exemplo: %(title)s [%(id)s].%(ext)s"))
         check_network(o)
         if o["cookie_mode"] == COOKIE_MODES[2] and not os.path.isfile(o["cookie_file"].strip()):
             raise ValueError(tr("O arquivo cookies.txt escolhido não foi encontrado."))
@@ -2965,7 +3019,7 @@ class App:
         return label
 
     def _add_job(self, url: str, opts: dict) -> Job:
-        job = Job(self.next_num, url, opts, self._job_label(opts))
+        job = Job(self.next_num, url, dict(opts), self._job_label(opts))
         self.next_num += 1
         self.jobs[str(job.num)] = job
         self.tree.insert("", "end", iid=str(job.num))
@@ -3055,6 +3109,38 @@ class App:
                 self._stop(job, CANCELED, "Cancelado")
                 self._cleanup_job(job)
 
+    def _queue_menu(self, event):
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        if row not in self.tree.selection():
+            self.tree.selection_set(row)
+        try:
+            self.menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.menu.grab_release()
+
+    def remove_selected(self):
+        """Tira os itens selecionados da fila (os que ainda não terminaram são cancelados)."""
+        jobs = self._selected()
+        active = [j for j in jobs if j.state in (WAIT, RUN, PAUSED)]
+        if not jobs or (active and not messagebox.askyesno(APP_TITLE, tr(
+                "Remover da fila {n} item(ns) ainda não concluído(s)? Os arquivos parciais "
+                "serão apagados.", n=len(active)))):
+            return
+        for job in jobs:
+            if job in active:
+                self._stop(job, CANCELED, "Cancelado")
+                self._cleanup_job(job)
+            self.tree.delete(str(job.num))
+            self.jobs.pop(str(job.num), None)
+
+    def copy_links(self):
+        links = [j.url for j in self._selected()]
+        if links:
+            self.root.clipboard_clear()
+            self.root.clipboard_append("\n".join(links))
+
     def _cleanup_job(self, job: Job):
         """Apaga, em segundo plano, o que ficou pela metade deste item."""
         thread, folder, log = job.thread, job.tmp_dir(), job.log_path
@@ -3069,6 +3155,22 @@ class App:
                 except OSError:
                     pass
         threading.Thread(target=work, daemon=True).start()
+
+    def _prune_logs(self, days: int = 30):
+        """Apaga logs com mais de 30 dias (menos os dos itens que ainda estão na fila)."""
+        folder = self.data_dir / "logs"
+        keep = {str(j.log_path) for j in self.jobs.values() if j.log_path}
+
+        def work():
+            limit = time.time() - days * 86400
+            try:
+                for f in folder.glob("*.log"):
+                    if str(f) not in keep and f.stat().st_mtime < limit:
+                        f.unlink()
+            except OSError:
+                pass
+        if folder.is_dir():
+            threading.Thread(target=work, daemon=True).start()
 
     def _sweep_temp(self):
         """Ao abrir: apaga sobras de downloads que não existem mais na fila.
